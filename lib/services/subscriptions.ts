@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { ensureTrustAccess } from "./trust";
 import { prisma } from "../db";
-import { bankConfig, bankRequest, receiptFor, safePaymentUrl, paymentTransition, failedPaymentStatus } from "../billing/tbank";
+import { bankConfig, bankRequest, receiptFor, safePaymentUrl, paymentUrlHost, paymentIdFromOrder, assertPaymentState, paymentTransition, failedPaymentStatus } from "../billing/tbank";
 import { sealTzData, openTzData } from "../tz-id/crypto";
 import { serviceCatalog, serviceHub } from "./bridge";
 import { periodEnd, recurringEnabled, subscriptionPeriods } from "./calendar";
@@ -33,18 +33,38 @@ export async function startServicePayment(subscription: ServiceSubscription, ind
   if (subscription.method === "INVOICE") throw Error("Ожидается выставление и сверка счёта администратором");
   const config = bankConfig();
   if (subscription.method === "RECURRING" && (!recurringEnabled() || config.receiptMode !== "bank")) throw Error("Для автосписаний нужны подтверждение банка и настроенная касса через банк");
-  const prior = await prisma.serviceCycle.findUnique({ where: { subscriptionId_cycleIndex: { subscriptionId: subscription.id, cycleIndex: index } } }); if (prior) { if (index === 0) await tryTrustAndSync(subscription.id); return prior; }
+  const prior = await prisma.serviceCycle.findUnique({ where: { subscriptionId_cycleIndex: { subscriptionId: subscription.id, cycleIndex: index } } });
+  if (prior) {
+    if (index === 0) await tryTrustAndSync(subscription.id);
+    return prisma.serviceCycle.findUniqueOrThrow({ where: { id: prior.id } });
+  }
   if (index > 0 && (!subscription.autoRenew || subscription.stopRequested || !subscription.rebillEncrypted || subscription.paidIndex !== index - 1)) throw Error("Продление остановлено");
   const eligibility = await serviceHub({ action: "eligibility", subject: subscription.tzSubject }); if (!eligibility.allowed) throw Error("Аккаунт TZ ID недоступен. Списание не отправлено.");
   const owner = await prisma.user.findUniqueOrThrow({ where: { id: subscription.userId } });
   const receipt = config.receiptMode === "bank" ? receiptFor(subscription.title, subscription.amountMinor, owner.email, "SERVICE") : undefined;
   const cycle = await prisma.serviceCycle.create({ data: { subscriptionId: subscription.id, cycleIndex: index, periodEnd: periodEnd(subscription.anchor, subscription.months, index), amountMinor: subscription.amountMinor, terminalKey: config.terminal } });
+  let stage = "init";
   try {
     const result = await bankRequest("Init", { Amount: cycle.amountMinor, OrderId: cycle.id, Description: subscription.title.slice(0, 140), PayType: "O", CustomerKey: subscription.userId, NotificationURL: `${config.origin}/api/subscriptions/bank/notify`, SuccessURL: `${config.origin}/subscriptions?payment=return`, FailURL: `${config.origin}/subscriptions?payment=failed`, ...(subscription.method === "RECURRING" && index === 0 ? { Recurrent: "Y" } : {}), DATA: { OperationInitiatorType: subscription.method === "RECURRING" ? (index === 0 ? "1" : "R") : "0" }, ...(receipt ? { Receipt: receipt } : {}) });
+    stage = "init_response";
     if (result.Success === false && String(result.ErrorCode) !== "0" && result.ErrorCode !== undefined) { await prisma.serviceCycle.updateMany({ where: { id: cycle.id, status: "CREATING" }, data: { status: "REJECTED", revision: { increment: 1 } } }); if (index === 0) await prisma.serviceSubscription.updateMany({ where: { id: subscription.id, paidIndex: -1 }, data: { status: "CANCELED", autoRenew: false, stopRequested: true, activeKey: null } }); await prisma.serviceNotice.upsert({ where: { id: `${cycle.id}:failed` }, create: { id: `${cycle.id}:failed`, subscriptionId: subscription.id, text: `Банк отказал в создании платежа за услугу «${subscription.title}». Новый доступ не выдан; уже оплаченный срок сохраняется. Новое списание автоматически не отправляется.` }, update: {} }); throw Error("Банк отказал в создании платежа"); }
-    if (result.Success !== true || String(result.ErrorCode) !== "0" || result.OrderId !== cycle.id || result.TerminalKey !== config.terminal || Number(result.Amount) !== cycle.amountMinor || !/^\d{1,20}$/.test(String(result.PaymentId))) throw Error("Неопределённый ответ банка");
-    const paymentUrl = index === 0 ? safePaymentUrl(result.PaymentURL) : "";
-    await prisma.serviceCycle.updateMany({ where: { id: cycle.id, status: "CREATING", revision: 1 }, data: { status: index === 0 ? "NEW" : "INITIALIZED", paymentId: String(result.PaymentId), paymentUrl, revision: { increment: 1 } } });
+    if (result.Success !== true || String(result.ErrorCode) !== "0" || result.OrderId !== cycle.id || result.TerminalKey !== config.terminal || Number(result.Amount) !== cycle.amountMinor || (typeof result.PaymentId === "number" && !Number.isSafeInteger(result.PaymentId)) || !/^\d{1,20}$/.test(String(result.PaymentId))) throw Error("Неопределённый ответ банка");
+    let paymentUrl = "";
+    if (index === 0) {
+      stage = "payment_url";
+      try { paymentUrl = safePaymentUrl(result.PaymentURL); }
+      catch {
+        await prisma.serviceCycle.updateMany({ where: { id: cycle.id, status: "CREATING", revision: 1 }, data: { paymentId: String(result.PaymentId), revision: { increment: 1 } } });
+        console.warn("[tbank] checkout URL requires review", { attemptId: cycle.id, host: paymentUrlHost(result.PaymentURL) });
+        throw Error("Ссылка ожидает проверки");
+      }
+    }
+    stage = "save_init";
+    const saved = await prisma.serviceCycle.updateMany({ where: { id: cycle.id, status: "CREATING", revision: 1 }, data: { status: index === 0 ? "NEW" : "INITIALIZED", paymentId: String(result.PaymentId), paymentUrl, revision: { increment: 1 } } });
+    if (!saved.count && index === 0) {
+      const early = await prisma.serviceCycle.updateMany({ where: { id: cycle.id, status: "CREATING", paymentId: String(result.PaymentId), paymentUrl: "" }, data: { status: "NEW", paymentUrl, revision: { increment: 1 } } });
+      if (!early.count) await prisma.serviceCycle.updateMany({ where: { id: cycle.id, status: { in: ["NEW", "FORM_SHOWED"] }, paymentId: String(result.PaymentId), paymentUrl: "" }, data: { paymentUrl, revision: { increment: 1 } } });
+    }
     if (index > 0) {
       const claimed = await prisma.$transaction(async tx => {
         const live = await tx.serviceSubscription.updateMany({ where: { id: subscription.id, autoRenew: true, stopRequested: false, paidIndex: index - 1 }, data: { updatedAt: new Date() } }); if (!live.count) return false;
@@ -52,10 +72,11 @@ export async function startServicePayment(subscription: ServiceSubscription, ind
       });
       if (!claimed) throw Error("Продление отменено до отправки списания");
       // A durable CHARGING tombstone is written first. Never repeat Charge after timeout/crash.
+      stage = "charge";
       await bankRequest("Charge", { PaymentId: String(result.PaymentId), RebillId: openTzData<string>(subscription.rebillEncrypted!) });
       await reconcileServiceCycle(cycle.id);
     }
-  } catch { /* Unknown outcomes remain locked. Only signed notifications/GetState can settle them. */ }
+  } catch { console.warn("[tbank] payment operation requires review", { attemptId: cycle.id, stage }); /* Unknown outcomes remain locked. */ }
   if (index === 0) await tryTrustAndSync(subscription.id);
   return prisma.serviceCycle.findUniqueOrThrow({ where: { id: cycle.id } });
 }
@@ -74,7 +95,15 @@ export async function applyServicePayment(data: Record<string, unknown>) {
     if (rebill && cycle.cycleIndex === 0 && sub.method === "RECURRING" && ["AUTHORIZED", "CONFIRMED"].includes(status) && data.Success === true) { await tx.serviceSubscription.updateMany({ where: { id: sub.id }, data: { rebillEncrypted: sealTzData(rebill) } }); }
     // CREATING/CHARGING/INITIALIZED are local, not bank statuses.
     const from = ["CREATING", "CHARGING", "INITIALIZED"].includes(cycle.status) ? "NEW" : cycle.status;
-    if (!paymentTransition(from, status)) return { ok: true, reused: true };
+    if (!paymentTransition(from, status)) {
+      // A signed NEW notification can arrive before Init completes. Preserve
+      // its bank ID without claiming the missing checkout URL was received.
+      if (cycle.status === "CREATING" && !cycle.paymentId && status === "NEW" && data.Success === true) {
+        const saved = await tx.serviceCycle.updateMany({ where: { id, revision: cycle.revision, status: "CREATING", paymentId: null }, data: { paymentId: pid, revision: { increment: 1 } } });
+        if (!saved.count) throw Error("Concurrent update");
+      }
+      return { ok: true, reused: true };
+    }
     const changed = await tx.serviceCycle.updateMany({ where: { id, revision: cycle.revision }, data: { status, paymentId: pid, revision: { increment: 1 }, ...(rebill ? { rebillEncrypted: sealTzData(rebill) } : {}) } }); if (!changed.count) throw Error("Concurrent update");
     if (status === "CONFIRMED" && cycle.cycleIndex > sub.paidIndex) {
       if (cycle.cycleIndex !== sub.paidIndex + 1) throw Error("Payment sequence mismatch");
@@ -94,8 +123,16 @@ export async function applyServicePayment(data: Record<string, unknown>) {
   });
 }
 export async function reconcileServiceCycle(id: string) {
-  const cycle = await prisma.serviceCycle.findUniqueOrThrow({ where: { id } }); if (!cycle.paymentId) return;
-  const result = await bankRequest("GetState", { PaymentId: cycle.paymentId }); await applyServicePayment(result);
+  const cycle = await prisma.serviceCycle.findUniqueOrThrow({ where: { id } });
+  let paymentId = cycle.paymentId;
+  if (!paymentId) {
+    if (cycle.status !== "CREATING") return;
+    const order = await bankRequest("CheckOrder", { OrderId: cycle.id });
+    paymentId = paymentIdFromOrder(order, cycle);
+  }
+  const result = await bankRequest("GetState", { PaymentId: paymentId });
+  assertPaymentState(result, cycle, paymentId);
+  await applyServicePayment(result);
 }
 export async function stopSubscription(id: string, userId: string, immediate = false) {
   return prisma.$transaction(async tx => {

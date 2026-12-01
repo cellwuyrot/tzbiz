@@ -6,12 +6,12 @@ vi.mock("@/lib/services/bridge", () => ({ serviceCatalog: vi.fn(), serviceHub: v
 vi.mock("@/lib/billing/tbank", async original => ({ ...await original<typeof import("@/lib/billing/tbank")>(), bankConfig: vi.fn(() => ({ terminal: "test-terminal", password: "synthetic", origin: "https://business.trioz.ru", receiptMode: "bank" })), bankRequest: vi.fn(), receiptFor: vi.fn(() => ({ Email: "customer@example.test" })) }));
 import { prisma } from "@/lib/db"; import { serviceCatalog, serviceHub } from "@/lib/services/bridge"; import { bankRequest } from "@/lib/billing/tbank";
 import { ensureTrustAccess, expireTrustAccess, queueServiceReminders } from "@/lib/services/trust";
-import { periodEnd, recurringEnabled } from "@/lib/services/calendar"; import { createSubscription, startServicePayment, applyServicePayment, stopSubscription, syncServiceAccess, purchasesEnabled } from "@/lib/services/subscriptions"; import { pollManualCompletion, runServiceJobs, sendServiceNotices } from "@/lib/services/worker"; import { sealTzData, openTzData } from "@/lib/tz-id/crypto";
+import { periodEnd, recurringEnabled } from "@/lib/services/calendar"; import { createSubscription, startServicePayment, applyServicePayment, reconcileServiceCycle, stopSubscription, syncServiceAccess, purchasesEnabled } from "@/lib/services/subscriptions"; import { pollManualCompletion, runServiceJobs, sendServiceNotices } from "@/lib/services/worker"; import { sealTzData, openTzData } from "@/lib/tz-id/crypto";
 let userId: string;
 beforeEach(async () => { vi.clearAllMocks(); vi.stubEnv("SUBSCRIPTIONS_ENABLED", "1"); vi.stubEnv("SUBSCRIPTION_TERMS_APPROVED", "1"); vi.stubEnv("TBANK_RECURRENT_ENABLED", "1"); vi.stubEnv("TBANK_RECURRENT_BANK_APPROVED", "1"); vi.stubEnv("TZ_ID_TOKEN_KEY", Buffer.alloc(32, 7).toString("base64")); await prisma.serviceTrustGrant.deleteMany(); await prisma.serviceTrustPolicy.deleteMany(); await prisma.serviceNotice.deleteMany(); await prisma.serviceCycle.deleteMany(); await prisma.serviceSubscription.deleteMany(); const user = await prisma.user.upsert({ where: { email: "customer@example.test" }, create: { email: "customer@example.test", name: "Customer", passwordHash: "unused" }, update: {} }); userId = user.id; vi.mocked(serviceHub).mockResolvedValue({ ok: true, allowed: true }); vi.mocked(serviceCatalog).mockResolvedValue([]); });
 afterAll(async () => { await prisma.$disconnect(); fs.rmSync(process.env.MANAGED_TEST_DIR!, { recursive: true, force: true }); vi.unstubAllEnvs(); });
 async function sub(extra = {}) { return prisma.serviceSubscription.create({ data: { userId, tzSubject: "central-sub", serviceId: "service-1", title: "Premium", snapshot: JSON.stringify({ accessKind: "PREMIUM" }), amountMinor: 10000, months: 1, method: "RECURRING", autoRenew: true, allowCancel: true, consent: "explicit consent", requestKey: crypto.randomUUID(), requestHash: "hash", activeKey: `${userId}:service-1`, anchor: new Date(), ...extra } }); }
-async function cycle(subscriptionId: string, extra = {}) { return prisma.serviceCycle.create({ data: { subscriptionId, cycleIndex: 0, periodEnd: new Date(Date.now() + 86400000), amountMinor: 10000, terminalKey: "test-terminal", paymentId: "123", status: "NEW", ...extra } }); }
+async function cycle(subscriptionId: string, extra = {}) { return prisma.serviceCycle.create({ data: { subscriptionId, cycleIndex: 0, periodEnd: new Date(Date.now() + 86400000), amountMinor: 10000, terminalKey: "test-terminal", paymentId: "123", paymentUrl: "https://securepay.tbank.ru/test", status: "NEW", ...extra } }); }
 function notice(id: string, extra = {}) { return { OrderId: id, PaymentId: "123", TerminalKey: "test-terminal", Amount: 10000, Status: "CONFIRMED", Success: true, ...extra }; }
 it.each([["2027-01-31T12:00:00Z", 1, 0, "2027-02-28T12:00:00.000Z"], ["2027-01-31T12:00:00Z", 1, 1, "2027-03-31T12:00:00.000Z"], ["2024-02-29T12:00:00Z", 12, 0, "2025-02-28T12:00:00.000Z"], ["2027-08-31T12:00:00Z", 6, 0, "2028-02-29T12:00:00.000Z"]])("keeps original calendar anchor %s", (anchor, months, index, result) => { expect(periodEnd(new Date(anchor), Number(months), Number(index)).toISOString()).toBe(result); });
 it("defaults all purchase gates off", () => { vi.stubEnv("SUBSCRIPTIONS_ENABLED", "0"); vi.stubEnv("TBANK_RECURRENT_BANK_APPROVED", "0"); expect(purchasesEnabled()).toBe(false); expect(recurringEnabled()).toBe(false); });
@@ -189,4 +189,65 @@ it("still sends a current provisional reminder to the registered account", async
   const s = await sub({ status: "TRUSTED", trustUntil: new Date(Date.now()+3600000) });
   await prisma.serviceNotice.create({ data: { id: `${s.id}:trust-reminder`, subscriptionId: s.id, text: "Оплата ещё не подтверждена" } });
   await sendServiceNotices(); expect((await prisma.serviceNotice.findUniqueOrThrow({ where: { id: `${s.id}:trust-reminder` } })).status).toBe("SENT");
+});
+
+it('retains the bank ID but never stores or opens an unapproved URL', async () => {
+  const s = await sub();
+  const logger = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  vi.mocked(bankRequest).mockImplementation(async (_method, payload) => ({ Success: true, ErrorCode: '0', OrderId: payload.OrderId, Amount: 10000, TerminalKey: 'test-terminal', PaymentId: '456', PaymentURL: 'https://unapproved.example/private-test-token' }));
+  const first = await startServicePayment(s);
+  expect(first).toMatchObject({ status: 'CREATING', paymentId: '456', paymentUrl: '' });
+  await startServicePayment(s);
+  expect(bankRequest).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(logger.mock.calls)).not.toContain('private-test-token');
+  expect(JSON.stringify(logger.mock.calls)).toContain('unapproved.example');
+  logger.mockRestore();
+});
+it('keeps the valid Init URL when a signed NEW notification wins the race', async () => {
+  const s = await sub();
+  vi.mocked(bankRequest).mockImplementation(async (_method, payload) => {
+    await applyServicePayment({ OrderId: payload.OrderId, PaymentId: '456', TerminalKey: 'test-terminal', Amount: 10000, Status: 'NEW', Success: true });
+    return { Success: true, ErrorCode: '0', OrderId: payload.OrderId, Amount: 10000, TerminalKey: 'test-terminal', PaymentId: '456', PaymentURL: 'https://pay.linksecurepayment.com/test' };
+  });
+  expect(await startServicePayment(s)).toMatchObject({ status: 'NEW', paymentId: '456', paymentUrl: 'https://pay.linksecurepayment.com/test' });
+  expect(bankRequest).toHaveBeenCalledTimes(1);
+});
+it('recovers the bank ID of a lost Init via read-only requests, without a second Init', async () => {
+  const s = await sub(); const c = await cycle(s.id, { status: 'CREATING', paymentId: null, paymentUrl: '' });
+  vi.mocked(bankRequest).mockImplementation(async method => method === 'CheckOrder'
+    ? { Success: true, ErrorCode: '0', OrderId: c.id, TerminalKey: 'test-terminal', Payments: [{ PaymentId: '456', Status: 'NEW' }] }
+    : { Success: true, ErrorCode: '0', OrderId: c.id, TerminalKey: 'test-terminal', Amount: 10000, PaymentId: '456', Status: 'NEW' });
+  await reconcileServiceCycle(c.id);
+  expect(await prisma.serviceCycle.findUniqueOrThrow({ where: { id: c.id } })).toMatchObject({ status: 'CREATING', paymentId: '456', paymentUrl: '' });
+  expect(vi.mocked(bankRequest).mock.calls.map(c => c[0])).toEqual(['CheckOrder', 'GetState']);
+  expect(await ensureTrustAccess(s.id)).toBe(false);
+});
+it('does not recover an ambiguous order with multiple bank payments', async () => {
+  const s = await sub(); const c = await cycle(s.id, { status: 'CREATING', paymentId: null, paymentUrl: '' });
+  vi.mocked(bankRequest).mockResolvedValue({ Success: true, ErrorCode: '0', OrderId: c.id, TerminalKey: 'test-terminal', Payments: [{ PaymentId: '456' }, { PaymentId: '789' }] });
+  await expect(reconcileServiceCycle(c.id)).rejects.toThrow();
+  expect((await prisma.serviceCycle.findUniqueOrThrow({ where: { id: c.id } })).paymentId).toBeNull();
+  expect(bankRequest).toHaveBeenCalledTimes(1);
+});
+it('rejects a missing or unapproved stored URL before granting trust access', async () => {
+  const s = await sub(); const c = await cycle(s.id, { paymentUrl: '' });
+  expect(await ensureTrustAccess(s.id)).toBe(false);
+  await prisma.serviceCycle.update({ where: { id: c.id }, data: { paymentUrl: 'https://unapproved.example/test' } });
+  expect(await ensureTrustAccess(s.id)).toBe(false);
+});
+it('does not lose the safe URL when FORM_SHOWED arrives first', async () => {
+  const s = await sub();
+  vi.mocked(bankRequest).mockImplementation(async (_method, payload) => {
+    await applyServicePayment({ OrderId: payload.OrderId, PaymentId: '456', TerminalKey: 'test-terminal', Amount: 10000, Status: 'FORM_SHOWED', Success: true });
+    return { Success: true, ErrorCode: '0', OrderId: payload.OrderId, Amount: 10000, TerminalKey: 'test-terminal', PaymentId: '456', PaymentURL: 'https://pay.linksecurepayment.com/test' };
+  });
+  expect(await startServicePayment(s)).toMatchObject({ status: 'FORM_SHOWED', paymentId: '456', paymentUrl: 'https://pay.linksecurepayment.com/test' });
+});
+it('rejects mismatched GetState while recovering a lost bank ID', async () => {
+  const s = await sub(); const c = await cycle(s.id, { status: 'CREATING', paymentId: null, paymentUrl: '' });
+  vi.mocked(bankRequest).mockImplementation(async method => method === 'CheckOrder'
+    ? { Success: true, ErrorCode: '0', OrderId: c.id, TerminalKey: 'test-terminal', Payments: [{ PaymentId: '456' }] }
+    : { Success: true, ErrorCode: '0', OrderId: c.id, TerminalKey: 'test-terminal', Amount: 999, PaymentId: '456', Status: 'NEW' });
+  await expect(reconcileServiceCycle(c.id)).rejects.toThrow();
+  expect((await prisma.serviceCycle.findUniqueOrThrow({ where: { id: c.id } })).paymentId).toBeNull();
 });

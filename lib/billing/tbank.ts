@@ -30,11 +30,28 @@ export function receiptFor(title: string, amount: number, email: string, product
 export function safePaymentUrl(value: unknown) {
   if (typeof value !== "string") throw Error("Банк не вернул ссылку на оплату.");
   const u = new URL(value);
-  const allowed = ["securepay.tinkoff.ru", "securepay.tbank.ru", "pay.tbank.ru", "pay.tbank-online.com"];
+  const allowed = ["securepay.tinkoff.ru", "securepay.tbank.ru", "pay.tbank.ru", "pay.tbank-online.com", "pay.linksecurepayment.com"];
   if (u.protocol !== "https:" || !allowed.includes(u.hostname) || u.username || u.password || u.port) throw Error("Банк вернул недопустимый адрес оплаты.");
   return u.toString();
 }
-export async function bankRequest(method: "Init" | "GetState" | "Charge", payload: Record<string, unknown>) {
+// A hostname is useful for support; never log the link, its path or query.
+export function paymentUrlHost(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 2048) return null;
+  try {
+    const u = new URL(value);
+    return u.protocol === "https:" && !u.username && !u.password && !u.port ? u.hostname : null;
+  } catch { return null; }
+}
+export function paymentIdFromOrder(result: Record<string, unknown>, attempt: { id: string; terminalKey: string }) {
+  if (result.Success !== true || String(result.ErrorCode) !== "0" || result.OrderId !== attempt.id || result.TerminalKey !== attempt.terminalKey || !Array.isArray(result.Payments) || result.Payments.length !== 1) throw Error("Cannot identify bank payment");
+  const value = result.Payments[0]?.PaymentId;
+  if ((typeof value === "number" && !Number.isSafeInteger(value)) || !/^\d{1,20}$/.test(String(value))) throw Error("Invalid bank payment ID");
+  return String(value);
+}
+export function assertPaymentState(result: Record<string, unknown>, attempt: { id: string; terminalKey: string }, paymentId: string) {
+  if (result.Success !== true || String(result.ErrorCode) !== "0" || result.OrderId !== attempt.id || result.TerminalKey !== attempt.terminalKey || (typeof result.PaymentId === "number" && !Number.isSafeInteger(result.PaymentId)) || String(result.PaymentId) !== paymentId) throw Error("Bank payment mismatch");
+}
+export async function bankRequest(method: "Init" | "GetState" | "CheckOrder" | "Charge", payload: Record<string, unknown>) {
   const c = bankConfig();
   const data = { ...payload, TerminalKey: c.terminal };
   const response = await fetch(`https://securepay.tinkoff.ru/v2/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...data, Token: bankToken(data, c.password) }), signal: AbortSignal.timeout(12_000), redirect: "error", cache: "no-store" });

@@ -3,7 +3,7 @@ import { getCurrentUser } from "@/lib/auth";
 import { prisma } from "@/lib/db";
 import { jsonError, verifyCsrf } from "@/lib/security";
 import { consumeRate } from "@/lib/rate-limit";
-import { bankRequest } from "@/lib/billing/tbank";
+import { bankRequest, paymentIdFromOrder, assertPaymentState } from "@/lib/billing/tbank";
 import { applyBankState } from "@/lib/billing/payment-state";
 export async function POST(r: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const user = await getCurrentUser();
@@ -15,12 +15,18 @@ export async function POST(r: NextRequest, { params }: { params: Promise<{ id: s
   if (!(await consumeRate("payment-state", user.id, 30, 60_000)).allowed) return jsonError("Подождите минуту перед следующей проверкой.", 429);
   const payment = await prisma.bankPayment.findFirst({ where: { orderId: id }, orderBy: { createdAt: "desc" } });
   if (!payment) return NextResponse.json({ status: "NOT_CREATED" });
-  if (!payment.paymentId) return NextResponse.json({ status: payment.status });
   try {
-    const result = await bankRequest("GetState", { PaymentId: payment.paymentId });
-    if (result.Success !== true) return jsonError("Банк пока не подтвердил статус. Повторите позже.", 502);
+    let paymentId = payment.paymentId;
+    if (!paymentId) {
+      if (payment.status !== "CREATING") return NextResponse.json({ status: payment.status });
+      const orderResult = await bankRequest("CheckOrder", { OrderId: payment.id });
+      paymentId = paymentIdFromOrder(orderResult, payment);
+    }
+    const result = await bankRequest("GetState", { PaymentId: paymentId });
+    assertPaymentState(result, payment, paymentId);
     await applyBankState(result);
     const current = await prisma.bankPayment.findUnique({ where: { id: payment.id } });
-    return NextResponse.json({ status: current?.status }, { headers: { "Cache-Control": "no-store" } });
+    const linkUnavailable = !!current?.paymentId && !current.paymentUrl && ["CREATING", "NEW", "FORM_SHOWED"].includes(current.status);
+    return NextResponse.json({ status: current?.status, linkUnavailable }, { headers: { "Cache-Control": "no-store" } });
   } catch { return jsonError("Не удалось проверить статус в банке. Повторите позже.", 502); }
 }

@@ -43,3 +43,14 @@ it.each([["CONFIRMED", "AUTHORIZED"], ["CONFIRMED", "NEW"], ["REFUNDED", "CONFIR
 it.each([["CREATING", "CONFIRMED"], ["NEW", "CONFIRMED"], ["AUTHORIZED", "CONFIRMED"], ["CONFIRMED", "REFUNDED"], ["CONFIRMED", "PARTIAL_REFUNDED"]])("accepts status %s → %s", (from, to) => expect(paymentTransition(from, to)).toBe(true));
 it.each(["pay.tbank.ru", "pay.tbank-online.com"])("accepts the bank payment form host %s", host => expect(safePaymentUrl(`https://${host}/synthetic-test`)).toBe(`https://${host}/synthetic-test`));
 it.each(["https://pay.tbank-online.com.evil.test/a", "http://pay.tbank-online.com/a", "https://user@pay.tbank-online.com/a", "https://pay.tbank-online.com:8443/a"])("does not weaken checkout validation: %s", value => expect(() => safePaymentUrl(value)).toThrow());
+it('accepts the bank-confirmed linksecurepayment host while rejecting impostors', () => {
+  expect(safePaymentUrl('https://pay.linksecurepayment.com/test')).toBe('https://pay.linksecurepayment.com/test');
+  for (const url of ['http://pay.linksecurepayment.com/test', 'https://pay.linksecurepayment.com.evil.test/test', 'https://user@pay.linksecurepayment.com/test', 'https://pay.linksecurepayment.com:8443/test']) expect(() => safePaymentUrl(url)).toThrow();
+});
+it('rejects ambiguous or mismatched bank order recovery replies', async () => {
+  const { paymentIdFromOrder } = await import('@/lib/billing/tbank');
+  const attempt = { id: 'test-attempt', terminalKey: 'test-terminal' };
+  const valid = { Success: true, ErrorCode: '0', OrderId: attempt.id, TerminalKey: attempt.terminalKey, Payments: [{ PaymentId: '123' }] };
+  expect(paymentIdFromOrder(valid, attempt)).toBe('123');
+  for (const bad of [{ ...valid, OrderId: 'other' }, { ...valid, TerminalKey: 'other' }, { ...valid, Payments: [] }, { ...valid, Payments: [{ PaymentId: '1' }, { PaymentId: '2' }] }, { ...valid, Payments: [{ PaymentId: 9999999999999999999 }] }]) expect(() => paymentIdFromOrder(bad, attempt)).toThrow();
+});

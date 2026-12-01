@@ -132,3 +132,39 @@ it("does not collect a second payment when a manual invoice already exists", asy
   expect((await pay(request(), ctx())).status).toBe(409);
   expect(bankRequest).not.toHaveBeenCalled();
 });
+it('retains the bank ID but never stores an unapproved order URL or duplicates Init', async () => {
+  vi.mocked(bankRequest).mockImplementation(async (_method, payload) => ({ Success: true, ErrorCode: '0', TerminalKey: 'test-terminal', OrderId: payload.OrderId, Amount: payload.Amount, PaymentId: '123456789', PaymentURL: 'https://unapproved.example/test' }));
+  expect((await pay(request(), ctx())).status).toBe(502);
+  const p = await prisma.bankPayment.findFirstOrThrow({ where: { orderId } });
+  expect(p).toMatchObject({ status: 'CREATING', paymentId: '123456789', paymentUrl: '' });
+  expect((await pay(request(), ctx())).status).toBe(409);
+  expect(bankRequest).toHaveBeenCalledTimes(1);
+});
+it('does not return an unapproved stored order URL', async () => {
+  await pay(request(), ctx());
+  const p = await prisma.bankPayment.findFirstOrThrow({ where: { orderId } });
+  await prisma.bankPayment.update({ where: { id: p.id }, data: { status: 'NEW', paymentUrl: 'https://unapproved.example/test' } });
+  const r = await pay(request(), ctx());
+  expect(r.status).toBe(409);
+  expect(JSON.stringify(await r.json())).not.toContain('unapproved.example');
+});
+it('keeps a valid URL when a signed NEW notification wins the Init race', async () => {
+  vi.mocked(bankRequest).mockImplementationOnce(async (_method, payload) => {
+    expect((await notification('NEW', { PaymentId: '123456789' })).status).toBe(200);
+    return { Success: true, ErrorCode: '0', TerminalKey: 'test-terminal', OrderId: payload.OrderId, Amount: payload.Amount, PaymentId: '123456789', PaymentURL: 'https://pay.linksecurepayment.com/test' };
+  });
+  const result = await pay(request(), ctx());
+  expect(result.status).toBe(200);
+  expect(await result.json()).toMatchObject({ paymentUrl: 'https://pay.linksecurepayment.com/test' });
+});
+it('checks the bank by order ID after a lost Init without creating another payment', async () => {
+  vi.mocked(bankRequest).mockRejectedValueOnce(Error('timeout'));
+  expect((await pay(request(), ctx())).status).toBe(502);
+  const p = await prisma.bankPayment.findFirstOrThrow({ where: { orderId } });
+  vi.mocked(bankRequest).mockImplementation(async method => method === 'CheckOrder'
+    ? { Success: true, ErrorCode: '0', TerminalKey: 'test-terminal', OrderId: p.id, Payments: [{ PaymentId: '123456789', Status: 'NEW' }] }
+    : { Success: true, ErrorCode: '0', TerminalKey: 'test-terminal', OrderId: p.id, Amount: p.amountMinor, PaymentId: '123456789', Status: 'NEW' });
+  expect((await check(request(), ctx())).status).toBe(200);
+  expect(await prisma.bankPayment.findUniqueOrThrow({ where: { id: p.id } })).toMatchObject({ status: 'NEW', paymentId: '123456789', paymentUrl: '' });
+  expect(vi.mocked(bankRequest).mock.calls.map(c => c[0])).toEqual(['Init', 'CheckOrder', 'GetState']);
+});

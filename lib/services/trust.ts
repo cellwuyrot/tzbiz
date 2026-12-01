@@ -1,4 +1,5 @@
 import { prisma } from "../db";
+import { safePaymentUrl } from "../billing/tbank";
 
 export async function trustHours() {
   const policy = await prisma.serviceTrustPolicy.findUnique({ where: { id: "services" } });
@@ -15,7 +16,9 @@ export async function ensureTrustAccess(subscriptionId: string) {
       // No speculative physical provisioning of hosting: this credit policy is for built-in account rights only.
       if (!["VPN", "PREMIUM"].includes(JSON.parse(sub.snapshot).accessKind)) return false;
       const cycle = await tx.serviceCycle.findUnique({ where: { subscriptionId_cycleIndex: { subscriptionId, cycleIndex: 0 } } });
-      if (!cycle?.paymentId || !["NEW", "FORM_SHOWED", "AUTHORIZED"].includes(cycle.status) || Date.now() - cycle.createdAt.getTime() > 15 * 60000) return false;
+      if (!cycle?.paymentId || !cycle.paymentUrl || !["NEW", "FORM_SHOWED", "AUTHORIZED"].includes(cycle.status) || Date.now() - cycle.createdAt.getTime() > 15 * 60000) return false;
+      // A missing or quarantined URL is never enough to grant provisional access.
+      try { safePaymentUrl(cycle.paymentUrl); } catch { return false; }
       const until = new Date(Date.now() + hours * 3600000);
       await tx.serviceTrustGrant.create({ data: { tzSubject: sub.tzSubject, serviceId: sub.serviceId, subscriptionId, until } });
       const lock = await tx.serviceSubscription.updateMany({ where: { id: sub.id, status: "PENDING", paidIndex: -1, syncVersion: sub.syncVersion, stopRequested: false }, data: { status: "TRUSTED", trustUntil: until, syncVersion: { increment: 1 }, syncPending: true } });

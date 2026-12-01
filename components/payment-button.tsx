@@ -14,7 +14,8 @@ export function PaymentButton({ orderId, checkOnly = false }: { orderId: string;
       const d = await response.json();
       if (!response.ok) throw Error(d.error || "Не удалось выполнить запрос.");
       if (d.paymentUrl) { window.location.assign(d.paymentUrl); return; }
-      if (d.status === "CREATING") setError("Банк ещё обрабатывает запрос. Если статус не меняется, обратитесь в поддержку — повторять оплату не нужно.");
+      if (d.linkUnavailable) setError("Банк создал платёж, но ссылка недоступна. Не платите повторно; обратитесь в поддержку.");
+      else if (d.status === "CREATING") setError("Банк ещё обрабатывает запрос. Если статус не меняется, обратитесь в поддержку — повторять оплату не нужно.");
       router.refresh();
     } catch(e) { setError(e instanceof Error ? e.message : "Ошибка оплаты."); }
     finally { setBusy(false); }
